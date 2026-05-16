@@ -1,0 +1,1437 @@
+Project Structure
+e-commerce/
+---photography/
+   app.py 
+   auth.py 
+   database.py 
+   utils.py 
+---routes/
+   init.py 
+   auth.py 
+   bookings.py 
+   packages.py 
+   tesmimonials.py
+   users.py
+
+
+
+=====app.py=====
+import os
+
+from flask import Flask, jsonify
+
+from database import init_db
+
+from routes.auth import auth_bp
+from routes.bookings import bookings_bp
+from routes.packages import packages_bp
+from routes.testimonials import testimonials_bp
+from routes.users import users_bp
+
+
+def create_app():
+    app = Flask(__name__)
+
+    app.config["SECRET_KEY"] = os.environ.get(
+        "SECRET_KEY",
+        "dev-secret-key"
+    )
+
+    # Register blueprints
+    app.register_blueprint(auth_bp)
+    app.register_blueprint(users_bp)
+    app.register_blueprint(packages_bp)
+    app.register_blueprint(bookings_bp)
+    app.register_blueprint(testimonials_bp)
+
+    # Error handlers
+    @app.errorhandler(404)
+    def not_found(_):
+        return jsonify({
+            "success": False,
+            "error": "Endpoint not found.",
+            "code": 404,
+        }), 404
+
+    @app.errorhandler(405)
+    def method_not_allowed(_):
+        return jsonify({
+            "success": False,
+            "error": "Method not allowed.",
+            "code": 405,
+        }), 405
+
+    @app.errorhandler(500)
+    def server_error(e):
+        return jsonify({
+            "success": False,
+            "error": str(e),
+            "code": 500,
+        }), 500
+
+    @app.get("/")
+    @app.get("/api")
+    def health():
+        return jsonify({
+            "success": True,
+            "name": "LensLux Photography API",
+            "status": "running",
+            "version": "1.0.0",
+        })
+
+    return app
+
+
+if __name__ == "__main__":
+    init_db()
+
+    app = create_app()
+
+    debug = os.environ.get("FLASK_DEBUG", "true").lower() == "true"
+
+    app.run(
+        host="0.0.0.0",
+        port=5000,
+        debug=debug,
+    )
+
+
+==============auth.py==================
+import hashlib
+import hmac
+import secrets
+from datetime import datetime, timedelta
+from functools import wraps
+
+from flask import jsonify, request
+
+from database import get_db
+
+TOKEN_TTL_DAYS = 30
+
+
+def hash_password(password):
+    salt = secrets.token_hex(16)
+
+    digest = hashlib.sha256(
+        f"{salt}{password}".encode()
+    ).hexdigest()
+
+    return f"{salt}${digest}"
+
+
+def verify_password(password, stored):
+
+    if not stored:
+        return False
+
+    try:
+        salt, digest = stored.split("$", 1)
+
+    except ValueError:
+        legacy = hashlib.sha256(
+            password.encode()
+        ).hexdigest()
+
+        return hmac.compare_digest(stored, legacy)
+
+    candidate = hashlib.sha256(
+        f"{salt}{password}".encode()
+    ).hexdigest()
+
+    return hmac.compare_digest(candidate, digest)
+
+
+def create_token(user_id):
+
+    token = secrets.token_urlsafe(32)
+
+    expires = (
+        datetime.utcnow() +
+        timedelta(days=TOKEN_TTL_DAYS)
+    ).isoformat()
+
+    with get_db() as conn:
+
+        conn.execute("""
+        INSERT INTO sessions (
+            token,
+            user_id,
+            expires_at
+        )
+        VALUES (?, ?, ?)
+        """, (token, user_id, expires))
+
+        conn.commit()
+
+    return token
+
+
+def get_user_from_token(token):
+
+    if not token:
+        return None
+
+    with get_db() as conn:
+
+        return conn.execute("""
+        SELECT u.*
+        FROM sessions s
+        JOIN users u
+        ON u.id = s.user_id
+        WHERE s.token = ?
+        AND s.expires_at > ?
+        """, (
+            token,
+            datetime.utcnow().isoformat(),
+        )).fetchone()
+
+
+def revoke_token(token):
+
+    with get_db() as conn:
+        conn.execute(
+            "DELETE FROM sessions WHERE token = ?",
+            (token,),
+        )
+        conn.commit()
+
+
+def revoke_all_tokens(user_id):
+
+    with get_db() as conn:
+        conn.execute(
+            "DELETE FROM sessions WHERE user_id = ?",
+            (user_id,),
+        )
+        conn.commit()
+
+
+def get_bearer_token():
+
+    auth = request.headers.get(
+        "Authorization",
+        "",
+    )
+
+    if auth.startswith("Bearer "):
+        return auth[7:].strip()
+
+    return None
+
+
+def get_current_user():
+
+    token = get_bearer_token()
+
+    if not token:
+        return None
+
+    return get_user_from_token(token)
+
+
+def login_required(fn):
+
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+
+        user = get_current_user()
+
+        if not user:
+            return jsonify({
+                "success": False,
+                "error": "Authentication required.",
+                "code": 401,
+            }), 401
+
+        return fn(*args, **kwargs)
+
+    return wrapper
+
+
+def verify_google_id_token(id_token):
+
+    if not id_token.startswith("demo."):
+        return None
+
+    try:
+        _, sub, email, *name = id_token.split(".")
+
+        return {
+            "sub": sub,
+            "email": email,
+            "name": " ".join(name),
+        }
+
+    except Exception:
+        return None
+
+
+==============database.py==============
+import json
+import os
+import sqlite3
+
+DB_PATH = os.path.join(
+    os.path.dirname(__file__),
+    "photography.db"
+)
+
+
+def get_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def init_db():
+    with get_db() as conn:
+
+        conn.executescript("""
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            email TEXT UNIQUE NOT NULL,
+            password_hash TEXT,
+            google_id TEXT UNIQUE,
+            is_admin INTEGER DEFAULT 0,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE TABLE IF NOT EXISTS sessions (
+            token TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            expires_at TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS packages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            category TEXT NOT NULL,
+            price REAL NOT NULL,
+            duration TEXT NOT NULL,
+            description TEXT,
+            features TEXT NOT NULL,
+            is_popular INTEGER DEFAULT 0,
+            emoji TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS testimonials (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            rating INTEGER NOT NULL,
+            message TEXT NOT NULL,
+            avatar_initials TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS bookings (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            package_id INTEGER NOT NULL,
+            event_date TEXT NOT NULL,
+            event_time TEXT NOT NULL,
+            event_location TEXT NOT NULL,
+            event_details TEXT,
+            guest_count INTEGER DEFAULT 0,
+            status TEXT DEFAULT 'pending',
+            total_amount REAL NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+            FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
+            FOREIGN KEY(package_id) REFERENCES packages(id)
+        );
+        """)
+
+        seed_packages(conn)
+        seed_testimonials(conn)
+
+        conn.commit()
+
+
+def seed_packages(conn):
+
+    count = conn.execute(
+        "SELECT COUNT(*) FROM packages"
+    ).fetchone()[0]
+
+    if count > 0:
+        return
+
+    packages = [
+        (
+            "Basic Debut",
+            "debut",
+            12000,
+            "4 hours",
+            "Perfect debut coverage.",
+            json.dumps(["100 edited photos"]),
+            0,
+            "🌸",
+        ),
+        (
+            "Wedding Platinum",
+            "wedding",
+            55000,
+            "Full day",
+            "Premium wedding package.",
+            json.dumps(["700 edited photos"]),
+            1,
+            "💒",
+        ),
+    ]
+
+    conn.executemany("""
+    INSERT INTO packages (
+        name,
+        category,
+        price,
+        duration,
+        description,
+        features,
+        is_popular,
+        emoji
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    """, packages)
+
+
+def seed_testimonials(conn):
+
+    count = conn.execute(
+        "SELECT COUNT(*) FROM testimonials"
+    ).fetchone()[0]
+
+    if count > 0:
+        return
+
+    testimonials = [
+        (
+            "Maria Santos",
+            "Wedding",
+            5,
+            "Amazing photos!",
+            "MS",
+        ),
+    ]
+
+    conn.executemany("""
+    INSERT INTO testimonials (
+        name,
+        event_type,
+        rating,
+        message,
+        avatar_initials
+    )
+    VALUES (?, ?, ?, ?, ?)
+    """, testimonials)
+
+
+=======================utils============
+import json
+import re
+from datetime import date, time
+
+from flask import jsonify
+
+EMAIL_RE = re.compile(
+    r"^[^\s@]+@[^\s@]+\.[^\s@]+$"
+)
+
+
+VALID_CATEGORIES = {
+    "debut",
+    "christening",
+    "wedding",
+    "birthday",
+    "anniversary",
+    "reunion",
+    "solo",
+}
+
+
+def ok(data=None, message=None, status=200):
+
+    body = {"success": True}
+
+    if message:
+        body["message"] = message
+
+    if data is not None:
+        body["data"] = data
+
+    return jsonify(body), status
+
+
+def error(message, status=400, details=None):
+
+    body = {
+        "success": False,
+        "error": message,
+        "code": status,
+    }
+
+    if details:
+        body["details"] = details
+
+    return jsonify(body), status
+
+def serialize_booking(row):
+    return {
+        "id": row["id"],
+        "user_id": row["user_id"],
+        "package_id": row["package_id"],
+        "event_date": row["event_date"],
+        "event_time": row["event_time"],
+        "event_location": row["event_location"],
+        "event_details": row["event_details"],
+        "guest_count": row["guest_count"],
+        "status": row["status"],
+        "total_amount": row["total_amount"],
+        "created_at": row["created_at"],
+    }
+def serialize_user(row):
+
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "email": row["email"],
+        "created_at": row["created_at"],
+    }
+
+
+def not_found(resource="Resource"):
+    return error(f"{resource} not found.", 404)
+
+
+def serialize_package(row):
+
+    try:
+        features = json.loads(row["features"])
+
+    except Exception:
+        features = []
+
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "category": row["category"],
+        "price": row["price"],
+        "duration": row["duration"],
+        "description": row["description"],
+        "features": features,
+        "emoji": row["emoji"],
+        "is_popular": bool(row["is_popular"]),
+    }
+
+
+def validate_email(email):
+
+    if not email:
+        return "Email is required."
+
+    if not EMAIL_RE.match(email):
+        return "Invalid email address."
+
+    return None
+
+
+def validate_password(password):
+
+    if not password:
+        return "Password is required."
+
+    if len(password) < 6:
+        return "Password must be at least 6 characters."
+
+    return None
+
+
+def validate_date(value):
+
+    try:
+        d = date.fromisoformat(value)
+
+    except Exception:
+        return "Invalid date format."
+
+    if d < date.today():
+        return "Date must be in the future."
+
+    return None
+
+
+def validate_time(value):
+
+    try:
+        time.fromisoformat(value)
+
+    except Exception:
+        return "Invalid time format."
+
+    return None
+
+
+def collect_errors(**kwargs):
+
+    return [
+        value
+        for value in kwargs.values()
+        if value
+    ]
+
+
+
+===================init.py=================
+from .auth import auth_bp as auth
+from .bookings import bookings_bp as bookings
+from .packages import packages_bp as packages
+from .testimonials import testimonials_bp as testimonials
+from .users import users_bp as users
+
+__all__ = ["auth", "bookings", "packages", "testimonials", "users"]
+
+
+==================auth.py===========================
+from flask import Blueprint, request
+
+from database import get_db
+from auth import (
+    create_token,
+    get_bearer_token,
+    get_current_user,
+    hash_password,
+    login_required,
+    revoke_token,
+    verify_google_id_token,
+    verify_password,
+)
+
+from utils import (
+    collect_errors,
+    error,
+    ok,
+    serialize_user,
+    validate_email,
+    validate_password,
+)
+
+auth_bp = Blueprint(
+    "auth",
+    __name__,
+    url_prefix="/api/auth",
+)
+
+# SIGNUP
+
+@auth_bp.post("/signup")
+def signup():
+
+    body = request.get_json(silent=True) or {}
+
+    name = (body.get("name") or "").strip()
+    email = (body.get("email") or "").strip().lower()
+    password = body.get("password") or ""
+    confirm_password = body.get("confirm_password") or ""
+
+    errors = collect_errors(
+        name=None if name else "Name is required.",
+        email=validate_email(email),
+        password=validate_password(password),
+    )
+
+    if not isinstance(errors, dict):
+        errors = {}
+
+    error("msg", 422, errors)
+
+    if errors:
+        return error("Validation failed.", 422, errors)
+
+    try:
+        with get_db() as conn:
+
+            existing_user = conn.execute(
+                "SELECT id FROM users WHERE email = ?",
+                (email,),
+            ).fetchone()
+
+            if existing_user:
+                return error("Email already registered.", 409)
+
+            password_hash = hash_password(password)
+
+            cursor = conn.execute(
+                """
+                INSERT INTO users (name, email, password_hash)
+                VALUES (?, ?, ?)
+                """,
+                (name, email, password_hash),
+            )
+
+            conn.commit()
+
+            user = conn.execute(
+                "SELECT * FROM users WHERE id = ?",
+                (cursor.lastrowid,),
+            ).fetchone()
+
+    except Exception as e:
+        return error(f"Failed to create account: {str(e)}", 500)
+
+    token = create_token(user["id"])
+
+    return ok(
+        {
+            "user": serialize_user(user),
+            "token": token,
+        },
+        "Account created successfully.",
+        201,
+    )
+
+
+# LOGIN
+
+@auth_bp.post("/login")
+def login():
+
+    body = request.get_json(silent=True) or {}
+
+    email = (body.get("email") or "").strip().lower()
+    password = body.get("password") or ""
+
+    if not email or not password:
+        return error("Email and password are required.", 422)
+
+    try:
+        with get_db() as conn:
+            user = conn.execute(
+                "SELECT * FROM users WHERE email = ?",
+                (email,),
+            ).fetchone()
+
+    except Exception:
+        return error("Database error.", 500)
+
+    if not user:
+        return error("Invalid email or password.", 401)
+
+    password_hash = user["password_hash"]
+
+    if not password_hash:
+        return error("This account uses Google sign-in.", 401)
+
+    if not verify_password(password, password_hash):
+        return error("Invalid email or password.", 401)
+
+    token = create_token(user["id"])
+
+    return ok(
+        {
+            "user": serialize_user(user),
+            "token": token,
+        },
+        f"Welcome back, {user['name']}!",
+    )
+
+
+# GOOGLE LOGIN
+
+@auth_bp.post("/google")
+def google_login():
+
+    body = request.get_json(silent=True) or {}
+
+    id_token = (body.get("id_token") or "").strip()
+
+    if not id_token:
+        return error("id_token is required.", 422)
+
+    payload = verify_google_id_token(id_token)
+
+    if not payload:
+        return error("Invalid or expired Google token.", 401)
+
+    google_sub = payload.get("sub")
+    google_email = (payload.get("email") or "").lower()
+    google_name = payload.get("name") or "Google User"
+
+    if not google_sub or not google_email:
+        return error("Invalid Google account data.", 401)
+
+    try:
+        with get_db() as conn:
+
+            user = conn.execute(
+                """
+                SELECT *
+                FROM users
+                WHERE google_id = ?
+                   OR email = ?
+                """,
+                (google_sub, google_email),
+            ).fetchone()
+
+            is_new_user = user is None
+
+            if is_new_user:
+
+                cursor = conn.execute(
+                    """
+                    INSERT INTO users (name, email, google_id)
+                    VALUES (?, ?, ?)
+                    """,
+                    (google_name, google_email, google_sub),
+                )
+
+                conn.commit()
+
+                user = conn.execute(
+                    "SELECT * FROM users WHERE id = ?",
+                    (cursor.lastrowid,),
+                ).fetchone()
+
+            elif not user["google_id"]:
+
+                conn.execute(
+                    """
+                    UPDATE users
+                    SET google_id = ?
+                    WHERE id = ?
+                    """,
+                    (google_sub, user["id"]),
+                )
+
+                conn.commit()
+
+                user = conn.execute(
+                    "SELECT * FROM users WHERE id = ?",
+                    (user["id"],),
+                ).fetchone()
+
+    except Exception:
+        return error("Google authentication failed.", 500)
+
+    token = create_token(user["id"])
+
+    message = (
+        "Account created via Google."
+        if is_new_user
+        else f"Welcome back, {user['name']}!"
+    )
+
+    return ok(
+        {
+            "user": serialize_user(user),
+            "token": token,
+        },
+        message,
+    )
+
+
+# LOGOUT
+@auth_bp.post("/logout")
+@login_required
+def logout():
+
+    token = get_bearer_token()
+
+    if token:
+        revoke_token(token)
+
+    return ok(message="Logged out successfully.")
+
+
+# CURRENT USER
+
+@auth_bp.get("/me")
+@login_required
+def me():
+
+    user = get_current_user()
+
+    if not user:
+        return error("User not found.", 404)
+
+    return ok(
+        {
+            "user": serialize_user(user),
+        }
+    )
+
+
+
+=====================bookings============================
+from flask import Blueprint, request
+
+from auth import get_current_user, login_required
+from database import get_db
+from utils import (
+    error,
+    not_found,
+    ok,
+    serialize_booking,
+    validate_date,
+    validate_time,
+)
+
+bookings_bp = Blueprint(
+    "bookings",
+    __name__,
+    url_prefix="/api/bookings",
+)
+
+
+# =============================================================================
+# CREATE BOOKING
+# =============================================================================
+
+@bookings_bp.post("")
+@login_required
+def create_booking():
+    """Create booking."""
+
+    user = get_current_user()
+
+    if not user:
+        return error("Unauthorized.", 401)
+
+    body = request.get_json(silent=True) or {}
+
+    package_id = body.get("package_id")
+    event_date = (body.get("event_date") or "").strip()
+    event_time = (body.get("event_time") or "").strip()
+    event_location = (body.get("event_location") or "").strip()
+    event_details = (body.get("event_details") or "").strip()
+    guest_count = body.get("guest_count", 0)
+
+    if not package_id:
+        return error("package_id is required.", 422)
+
+    date_error = validate_date(event_date)
+    if date_error:
+        return error(date_error, 422)
+
+    time_error = validate_time(event_time)
+    if time_error:
+        return error(time_error, 422)
+
+    if not event_location:
+        return error("Event location is required.", 422)
+
+    try:
+        guest_count = int(guest_count)
+    except (TypeError, ValueError):
+        return error("guest_count must be a number.", 422)
+
+    with get_db() as conn:
+
+        package = conn.execute(
+            "SELECT * FROM packages WHERE id = ?",
+            (package_id,),
+        ).fetchone()
+
+        if not package:
+            return not_found("Package")
+
+        cursor = conn.execute(
+            """
+            INSERT INTO bookings (
+                user_id,
+                package_id,
+                event_date,
+                event_time,
+                event_location,
+                event_details,
+                guest_count,
+                total_amount
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                user["id"],
+                package_id,
+                event_date,
+                event_time,
+                event_location,
+                event_details,
+                guest_count,
+                package["price"],
+            ),
+        )
+
+        conn.commit()
+
+        booking = conn.execute(
+            """
+            SELECT *
+            FROM bookings
+            WHERE id = ?
+            """,
+            (cursor.lastrowid,),
+        ).fetchone()
+
+    return ok(
+        {
+            "booking": serialize_booking(booking),
+        },
+        "Booking created successfully.",
+        201,
+    )
+
+
+# =============================================================================
+# LIST MY BOOKINGS
+# =============================================================================
+
+@bookings_bp.get("")
+@login_required
+def list_my_bookings():
+    """List current user's bookings."""
+
+    user = get_current_user()
+
+    if not user:
+        return error("Unauthorized.", 401)
+
+    with get_db() as conn:
+
+        rows = conn.execute(
+            """
+            SELECT
+                b.*,
+                p.name AS pkg_name,
+                p.category,
+                p.emoji
+            FROM bookings b
+            JOIN packages p ON p.id = b.package_id
+            WHERE b.user_id = ?
+            ORDER BY b.created_at DESC
+            """,
+            (user["id"],),
+        ).fetchall()
+
+    bookings = [serialize_booking(row) for row in rows]
+
+    return ok(
+        {
+            "bookings": bookings,
+            "total": len(bookings),
+        }
+    )
+
+
+# =============================================================================
+# GET SINGLE BOOKING
+# =============================================================================
+
+@bookings_bp.get("/<int:booking_id>")
+@login_required
+def get_booking(booking_id: int):
+    """Get booking details."""
+
+    user = get_current_user()
+
+    if not user:
+        return error("Unauthorized.", 401)
+
+    with get_db() as conn:
+
+        booking = conn.execute(
+            """
+            SELECT *
+            FROM bookings
+            WHERE id = ? AND user_id = ?
+            """,
+            (
+                booking_id,
+                user["id"],
+            ),
+        ).fetchone()
+
+    if not booking:
+        return not_found("Booking")
+
+    return ok(
+        {
+            "booking": serialize_booking(booking),
+        }
+    )
+
+
+# =============================================================================
+# CANCEL BOOKING
+# =============================================================================
+
+@bookings_bp.patch("/<int:booking_id>/cancel")
+@login_required
+def cancel_booking(booking_id: int):
+    """Cancel booking."""
+
+    user = get_current_user()
+
+    if not user:
+        return error("Unauthorized.", 401)
+
+    with get_db() as conn:
+
+        booking = conn.execute(
+            """
+            SELECT *
+            FROM bookings
+            WHERE id = ? AND user_id = ?
+            """,
+            (
+                booking_id,
+                user["id"],
+            ),
+        ).fetchone()
+
+        if not booking:
+            return not_found("Booking")
+
+        if booking["status"] == "cancelled":
+            return error("Booking is already cancelled.", 400)
+
+        conn.execute(
+            """
+            UPDATE bookings
+            SET status = 'cancelled'
+            WHERE id = ?
+            """,
+            (booking_id,),
+        )
+
+        conn.commit()
+
+    return ok(message="Booking cancelled successfully.")
+
+
+===============packages.py=========================
+from flask import Blueprint, request
+from database import get_db
+from utils import (
+    VALID_CATEGORIES,
+    error,
+    not_found,
+    ok,
+    serialize_package,
+)
+
+packages_bp = Blueprint(
+    "packages",
+    __name__,
+    url_prefix="/api/packages",
+)
+
+
+@packages_bp.get("")
+def list_packages():
+    """List all photography packages."""
+    category = (request.args.get("category") or "").strip().lower()
+    popular = (request.args.get("popular") or "").strip().lower()
+
+    if category and category not in VALID_CATEGORIES:
+        return error(
+            f"Invalid category. Valid categories: "
+            f"{', '.join(sorted(VALID_CATEGORIES))}",
+            400,
+        )
+
+    query = "SELECT * FROM packages WHERE 1=1"
+    params = []
+
+    if category:
+        query += " AND LOWER(category) = ?"
+        params.append(category)
+
+    if popular == "true":
+        query += " AND is_popular = 1"
+
+    query += " ORDER BY price ASC"
+
+    with get_db() as conn:
+        rows = conn.execute(query, tuple(params)).fetchall()
+
+    packages = [serialize_package(row) for row in rows]
+
+    return ok({
+        "packages": packages,
+        "total": len(packages),
+    })
+
+
+@packages_bp.get("/categories")
+def get_categories():
+    """Get all package categories."""
+    with get_db() as conn:
+        rows = conn.execute("""
+            SELECT category, COUNT(*) AS total
+            FROM packages
+            GROUP BY category
+            ORDER BY category
+        """).fetchall()
+
+    categories = [
+        {
+            "name": row["category"],
+            "total": row["total"],
+        }
+        for row in rows
+    ]
+
+    return ok({"categories": categories})
+
+
+@packages_bp.get("/<int:package_id>")
+def get_package(package_id: int):
+    """Get package by ID."""
+    with get_db() as conn:
+        package = conn.execute(
+            "SELECT * FROM packages WHERE id = ?",
+            (package_id,),
+        ).fetchone()
+
+    if not package:
+        return not_found("Package")
+
+    return ok({
+        "package": serialize_package(package)
+    })
+
+
+=====================testimonials==========================
+from flask import Blueprint
+
+from database import get_db
+from utils import ok, serialize_testimonial  # type: ignore
+
+testimonials_bp = Blueprint(
+    "testimonials",
+    __name__,
+    url_prefix="/api/testimonials",
+)
+
+
+@testimonials_bp.get("")
+def list_testimonials():
+    """Get all testimonials."""
+    with get_db() as conn:
+        rows = conn.execute("""
+            SELECT *
+            FROM testimonials
+            ORDER BY id DESC
+        """).fetchall()
+
+    testimonials = [
+        serialize_testimonial(row)
+        for row in rows
+    ]
+
+    return ok({
+        "testimonials": testimonials,
+        "total": len(testimonials),
+    })
+
+
+==========================users==========================
+from flask import Blueprint, request
+
+from ..auth import (
+    get_current_user,
+    hash_password,
+    login_required,
+    revoke_all_tokens,
+    verify_password,
+)
+
+from ..database import get_db
+
+from ..utils import (
+    error,
+    ok,
+    serialize_user,
+    validate_email,
+    validate_password,
+)
+
+users_bp = Blueprint("users", __name__, url_prefix="/api/users")
+
+
+@users_bp.get("/me")
+@login_required
+def get_profile():
+    """Get authenticated user profile."""
+    user = get_current_user()
+    return ok({"user": serialize_user(user)})
+
+
+@users_bp.patch("/me")
+@login_required
+def update_profile():
+    """Update authenticated user profile."""
+    user = get_current_user()
+    body = request.get_json(silent=True) or {}
+
+    name = (body.get("name") or "").strip()
+    email = (body.get("email") or "").strip().lower()
+
+    if not name and not email:
+        return error("Provide at least one field to update.", 422)
+
+    updates = []
+    params = []
+
+    if name:
+        updates.append("name = ?")
+        params.append(name)
+
+    if email:
+        validation_error = validate_email(email)
+        if validation_error:
+            return error(validation_error, 422)
+
+        with get_db() as conn:
+            existing = conn.execute(
+                "SELECT id FROM users WHERE email = ? AND id != ?",
+                (email, user["id"]),
+            ).fetchone()
+
+        if existing:
+            return error("Email already exists.", 409)
+
+        updates.append("email = ?")
+        params.append(email)
+
+    params.append(user["id"])
+
+    with get_db() as conn:
+        conn.execute(
+            f"UPDATE users SET {', '.join(updates)} WHERE id = ?",
+            tuple(params),
+        )
+        conn.commit()
+
+        updated_user = conn.execute(
+            "SELECT * FROM users WHERE id = ?",
+            (user["id"],),
+        ).fetchone()
+
+    return ok(
+        {"user": serialize_user(updated_user)},
+        "Profile updated successfully.",
+    )
+
+
+@users_bp.patch("/me/password")
+@login_required
+def change_password():
+    """Change authenticated user password."""
+    user = get_current_user()
+    body = request.get_json(silent=True) or {}
+
+    current_password = body.get("current_password") or ""
+    new_password = body.get("new_password") or ""
+    confirm_password = body.get("confirm_password") or ""
+
+    if not user["password_hash"]:
+        return error(
+            "Password change is unavailable for Google-only accounts.",
+            400,
+        )
+
+    if not verify_password(current_password, user["password_hash"]):
+        return error("Current password is incorrect.", 401)
+
+    password_error = validate_password(new_password)
+    if password_error:
+        return error(password_error, 422)
+
+    if new_password != confirm_password:
+        return error("Passwords do not match.", 422)
+
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE users SET password_hash = ? WHERE id = ?",
+            (hash_password(new_password), user["id"]),
+        )
+        conn.commit()
+
+    revoke_all_tokens(user["id"])
+
+    return ok(
+        message="Password updated successfully. Please log in again."
+    )
+
+
+@users_bp.delete("/me")
+@login_required
+def delete_account():
+    """Delete authenticated user account."""
+    user = get_current_user()
+    body = request.get_json(silent=True) or {}
+
+    if body.get("confirm") != "DELETE":
+        return error(
+            'Send {"confirm":"DELETE"} to confirm account deletion.',
+            422,
+        )
+
+    with get_db() as conn:
+        conn.execute(
+            "DELETE FROM bookings WHERE user_id = ?",
+            (user["id"],),
+        )
+        conn.execute(
+            "DELETE FROM sessions WHERE user_id = ?",
+            (user["id"],),
+        )
+        conn.execute(
+            "DELETE FROM users WHERE id = ?",
+            (user["id"],),
+        )
+        conn.commit()
+
+    return ok(message="Account deleted successfully.")
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+    rlicks-login/
+├── frontend/
+│   ├── index.html
+│   ├── signup.html
+│   ├── dashboard.html
+│   ├── styles.css
+│   └── script.js
+└── e-commerce/
+    └── photography/
+        ├── app.py
+        ├── auth.py
+        ├── database.py
+        ├── utils.py
+        └── routes/
+            ├── _init_.py
+            ├── auth.py
+            ├── bookings.py
+            ├── packages.py
+            ├── testimonials.py
+            └── users.py
